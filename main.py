@@ -1,1 +1,853 @@
+"""
+दैनिक आहार फोटो  —  single-file FastAPI app (Vercel ready)
 
+FIX: photos ab hamesha DB (bytea, AES-256-GCM encrypted) me save hoti hain aur har baar DB se fetch hoke
+     user + admin dono ko dikhti hain. Browser session/localStorage me kuch save nahi hota.
+     Purani DB me 'img/thumb' column na hone ki wajah se insert fail hota tha -> ab schema version (v3) se
+     auto-migrate hota hai.
+
+Saari settings (password, codes, secret) code ke upar SETTINGS me hardcoded hain.
+"""
+import os, json, time, base64, hmac, hashlib, threading, uuid
+import urllib.request, urllib.parse
+import concurrent.futures as cf
+from datetime import datetime, timezone, timedelta
+
+try:
+    import psycopg            # optional: DB na ho to app memory storage se chalta hai
+except ImportError:
+    psycopg = None
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives import serialization
+
+# ===================== SETTINGS =====================
+# Photos SIRF Postgres DB me save hoti hain (memory / session / browser me kabhi nahi). DB na ho to upload nahi hoga.
+DATABASE_URL = ""               # << apna NAYA Postgres URL yahan paste karo (postgresql://user:pass@host:port/postgres). Khaali = PROJECT_REF + password se Supabase auto-find
+PROJECT_REF = "quwxmvicdymjkattoqfv"
+DB_PASSWORD = "rohit@9211#$"
+
+USER_CODE = "RP@#123"      # user (upload)
+UPLOAD_CODE = "PR@#321"    # admin (sab photo dekhe + delete)
+APP_SECRET = "diet-photo::rohit@9211#$::secret-key"      # encryption keys isi se bante hain (badlogey to purani photos nahi khulengi)
+
+GRANTED_IMG = ""
+DENIED_IMG = ""
+DEBUG = False      # True karoge to server ka error text response me aayega (sirf debugging ke liye)
+
+USER_LOC, ADMIN_LOC = "Areraj", "Punjab"        # USER code sirf Areraj se | ADMIN code sirf Punjab (Mohali) se
+ROLE_LOC = {"user": USER_LOC, "admin": ADMIN_LOC}
+
+DAY_START, DAY_END = 420, 1439
+MAX_FAILS, LOCK_MIN = 3, 30     # 3 galat try -> 30 min ke liye red 404 (block)
+TOKEN_TTL = 12 * 3600
+MAX_IMG_BYTES = 3 * 1024 * 1024
+SCHEMA_V = "v4"
+POOLER_REGIONS = ["ap-south-1", "ap-southeast-1", "ap-southeast-2", "ap-northeast-1", "ap-northeast-2",
+                  "us-east-1", "us-east-2", "us-west-1", "us-west-2", "ca-central-1", "sa-east-1",
+                  "eu-west-1", "eu-west-2", "eu-west-3", "eu-central-1", "eu-central-2", "eu-north-1"]
+# ====================================================
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+IST = timezone(timedelta(hours=5, minutes=30))
+b64e = lambda b: base64.b64encode(b).decode()
+b64d = lambda s: base64.b64decode(s)
+
+
+def ist_min():
+    n = datetime.now(IST)
+    return n.hour * 60 + n.minute
+
+
+# ---------------------------------------------------------------- keys
+def _hk(info: bytes, n=32) -> bytes:
+    return HKDF(hashes.SHA256(), n, None, info).derive(APP_SECRET.encode())
+
+_P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+DATA_KEY = _hk(b"data-at-rest")
+SIGN_KEY = _hk(b"token-sign")
+SRV_PRIV = ec.derive_private_key(int.from_bytes(_hk(b"ecdh-p256", 48), "big") % (_P256_N - 1) + 1, ec.SECP256R1())
+SRV_PUB = b64e(SRV_PRIV.public_key().public_bytes(serialization.Encoding.X962,
+                                                    serialization.PublicFormat.UncompressedPoint))
+
+
+def link_key(epk_b64: str) -> bytes:
+    peer = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), b64d(epk_b64))
+    return HKDF(hashes.SHA256(), 32, None, b"dietphoto-v1").derive(SRV_PRIV.exchange(ec.ECDH(), peer))
+
+
+def seal(data: bytes, aad: bytes) -> bytes:
+    n = os.urandom(12)
+    return n + AESGCM(DATA_KEY).encrypt(n, data, aad)
+
+
+def unseal(blob, aad: bytes) -> bytes:
+    blob = bytes(blob)
+    return AESGCM(DATA_KEY).decrypt(blob[:12], blob[12:], aad)
+
+
+def dev_hash(dev: str) -> str:
+    return hmac.new(SIGN_KEY, ("dev:" + dev).encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def code_ok(a: str, b: str) -> bool:
+    return hmac.compare_digest(hashlib.sha256(a.encode()).digest(), hashlib.sha256(b.encode()).digest())
+
+
+# ---------------------------------------------------------------- token
+def tok_make(p: dict) -> str:
+    p = {**p, "exp": int(time.time()) + TOKEN_TTL}
+    raw = b64e(json.dumps(p, separators=(",", ":")).encode())
+    return raw + "." + hmac.new(SIGN_KEY, raw.encode(), hashlib.sha256).hexdigest()
+
+
+def tok_read(t):
+    try:
+        raw, sig = t.split(".")
+        if not hmac.compare_digest(sig, hmac.new(SIGN_KEY, raw.encode(), hashlib.sha256).hexdigest()):
+            return None
+        p = json.loads(b64d(raw))
+        return p if p["exp"] > time.time() else None
+    except Exception:
+        return None
+
+
+class ApiErr(Exception):
+    pass
+
+
+class DbDown(Exception):
+    pass
+
+
+RANK = {"none": 0, "user": 1, "admin": 2}
+
+
+def need(d, role):
+    p = tok_read(d.get("tok", ""))
+    if not p:
+        raise ApiErr("SESSION")
+    if p["role"] != "none" and p["loc"] != ROLE_LOC.get(p["role"]):
+        raise ApiErr("SESSION")                   # galat location ka role token chalega hi nahi
+    if RANK[p["role"]] < RANK[role]:
+        raise ApiErr("DENIED")
+    return p
+
+
+# ---------------------------------------------------------------- rules (sab code me, DB se kuch match nahi hota)
+# Location: sirf coordinates ka circle code me. Areraj zone = Areraj + Bettiah/Champaran area, sirf Bihar.
+ZONES = [  # (naam, lat, lng, radius_km, all_day)
+    ("Punjab", 30.9, 75.85, 200, True),      # admin zone: poora Punjab (Mohali sahit)
+    ("Areraj", 26.68, 84.60, 70, False),     # user zone: Areraj + Bettiah district area, Bihar
+]
+BIHAR_BOX = (24.2, 27.6, 83.3, 88.3)         # lat_min, lat_max, lng_min, lng_max  (Areraj zone sirf Bihar ke andar)
+
+WIN = [dict(meal="breakfast", o=450, c=540, min=1, max=2), dict(meal="lunch", o=600, c=720, min=2, max=3),
+       dict(meal="snack", o=960, c=1080, min=2, max=2), dict(meal="dinner", o=1200, c=1320, min=2, max=3)]
+
+
+def hav(la1, lo1, la2, lo2):
+    from math import radians, sin, cos, asin, sqrt
+    a = sin(radians(la2 - la1) / 2) ** 2 + cos(radians(la1)) * cos(radians(la2)) * sin(radians(lo2 - lo1) / 2) ** 2
+    return 6371 * 2 * asin(sqrt(a))
+
+
+def coord_zone(lat, lng):
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return None
+    best = None
+    for n, la, lo, r, ad in ZONES:
+        if n == "Areraj" and not (BIHAR_BOX[0] <= lat <= BIHAR_BOX[1] and BIHAR_BOX[2] <= lng <= BIHAR_BOX[3]):
+            continue
+        dist = hav(la, lo, lat, lng)
+        if dist <= r and (best is None or dist < best[0]):
+            best = (dist, n, ad)
+    return {"name": best[1], "all_day": best[2]} if best else None
+
+
+# State + District: server lat/lng ko reverse-geocode karke (OpenStreetMap) state aur district nikalta hai,
+# phir naam se match karta hai. Coordinates ka circle sirf tab chalta hai jab geocoder se jawab hi na aaye.
+AREARAJ_STATE = "bihar"
+AREARAJ_DISTRICTS = ("champaran", "bettiah", "motihari")      # West/East (Purbi/Paschim) Champaran, Bettiah, Motihari
+ADMIN_STATE = "punjab"                                         # Punjab (Mohali sahit) — country India
+_GEO = {}
+
+
+def geo(lat, lng):
+    k = (round(lat, 2), round(lng, 2))
+    hit = _GEO.get(k)
+    if hit and time.time() - hit[0] < 6 * 3600:
+        return hit[1]
+    q = urllib.parse.urlencode({"format": "jsonv2", "lat": lat, "lon": lng, "zoom": 10,
+                                "addressdetails": 1, "accept-language": "en"})
+    rq = urllib.request.Request("https://nominatim.openstreetmap.org/reverse?" + q,
+                                headers={"User-Agent": "diet-photo-app/1.0"})
+    with urllib.request.urlopen(rq, timeout=6) as r:
+        a = json.loads(r.read()).get("address", {})
+    out = {"cc": str(a.get("country_code", "")).lower(), "state": str(a.get("state", "")).lower(),
+           "district": " ".join(str(a.get(x, "")) for x in ("state_district", "county", "district", "city_district",
+                                                          "city", "town", "village")).lower()}
+    _GEO[k] = (time.time(), out)
+    return out
+
+
+def match_zone(lat, lng):
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return None
+    try:
+        g = geo(lat, lng)
+    except Exception as e:
+        print("geocode failed, coordinate fallback:", repr(e))
+        return coord_zone(lat, lng)
+    if g["cc"] != "in":
+        return None
+    if g["state"] == AREARAJ_STATE and any(w in g["district"] for w in AREARAJ_DISTRICTS):
+        return {"name": "Areraj", "all_day": False}
+    if g["state"] == ADMIN_STATE:
+        return {"name": "Punjab", "all_day": True}
+    return None
+
+
+def today():
+    return datetime.now(IST).date()
+
+
+def is_open(p):
+    m = ist_min()
+    return (DAY_START <= m <= DAY_END) if p["all"] else any(w["o"] <= m < w["c"] for w in WIN)
+
+
+def ip_key(req):
+    ip = (req.headers.get("x-forwarded-for", "") or "x").split(",")[0].strip()
+    return hmac.new(SIGN_KEY, ("ip:" + ip).encode(), hashlib.sha256).hexdigest()[:32]
+
+
+# ---------------------------------------------------------------- storage (Postgres ya memory)
+SQL_INIT = r"""
+create table if not exists diet_uploads(
+  id uuid primary key,
+  meal text not null,
+  latitude float8, longitude float8,
+  device_id text, location_name text, created_day date,
+  img bytea, thumb bytea, mime text default 'image/jpeg',
+  created_at timestamptz not null default now());
+alter table diet_uploads add column if not exists img bytea;
+alter table diet_uploads add column if not exists thumb bytea;
+alter table diet_uploads add column if not exists mime text default 'image/jpeg';
+alter table diet_uploads add column if not exists location_name text;
+alter table diet_uploads add column if not exists created_day date;
+alter table diet_uploads add column if not exists device_id text;
+-- purane DB-trigger (jo DB se location match karte the) hata do: ab sab check code me hota hai
+drop trigger if exists trg_check_upload on diet_uploads;
+drop trigger if exists trg_check_location on diet_uploads;
+create index if not exists diet_uploads_loc_day on diet_uploads(location_name, created_day);
+create table if not exists login_attempts(k text not null, at timestamptz not null default now());
+create index if not exists login_attempts_k on login_attempts(k, at);
+"""
+
+
+class Pg:
+    kind = "postgres"
+
+    def __init__(self, kw):
+        self.kw = kw
+
+    def _c(self):
+        return psycopg.connect(connect_timeout=8, prepare_threshold=None, **self.kw)
+
+    def init(self):
+        with self._c() as c, c.cursor() as cur:
+            cur.execute("select pg_advisory_xact_lock(727272)")
+            cur.execute(SQL_INIT)
+
+    def add_fail(self, keys):
+        with self._c() as c, c.cursor() as cur:
+            cur.execute("delete from login_attempts where at < now() - interval '1 day'")
+            cur.executemany("insert into login_attempts(k) values (%s)", [(k,) for k in keys])
+
+    def fails(self, keys):
+        with self._c() as c, c.cursor() as cur:
+            cur.execute("""select coalesce(max(n),0) from (select count(*) n from login_attempts
+                           where k = any(%s) and at > now() - make_interval(mins => %s) group by k) t""", (keys, LOCK_MIN))
+            return cur.fetchone()[0]
+
+    def clear_fails(self, keys):
+        with self._c() as c, c.cursor() as cur:
+            cur.execute("delete from login_attempts where k = any(%s)", (keys,))
+
+    def count(self, loc, meal, day):
+        with self._c() as c, c.cursor() as cur:
+            cur.execute("select count(*) from diet_uploads where location_name=%s and meal=%s and created_day=%s",
+                        (loc, meal, day))
+            return cur.fetchone()[0]
+
+    def insert(self, r):
+        with self._c() as c, c.cursor() as cur:
+            cur.execute("""insert into diet_uploads(id, meal, latitude, longitude, device_id, location_name, created_day, img, thumb, mime)
+                           values (%s,%s,%s,%s,%s,%s,%s,%s,%s,'image/jpeg')""",
+                        (r["id"], r["meal"], r["lat"], r["lng"], r["owner"], r["loc"], r["day"], r["img"], r["thumb"]))
+            cur.execute("select octet_length(img), octet_length(thumb) from diet_uploads where id=%s", (r["id"],))
+            row = cur.fetchone()
+            if not row or not row[0] or not row[1]:
+                raise ApiErr("FAIL")
+            c.commit()
+
+    def listing(self, loc, day):
+        with self._c() as c, c.cursor() as cur:
+            cur.execute("""select id, meal, created_at from diet_uploads
+                           where location_name=%s and created_day=%s and img is not null
+                           order by created_at desc limit 300""", (loc, day))
+            return [(str(i), m, t) for i, m, t in cur.fetchall()]
+
+    def get(self, iid, loc, full):
+        with self._c() as c, c.cursor() as cur:
+            cur.execute(f"select {'img' if full else 'thumb'} from diet_uploads where id=%s and location_name=%s", (iid, loc))
+            r = cur.fetchone()
+        return bytes(r[0]) if r and r[0] is not None else None
+
+    def delete(self, iid, loc, admin):
+        with self._c() as c, c.cursor() as cur:
+            cur.execute("""delete from diet_uploads where id=%s and location_name=%s
+                           and (%s or created_at > now() - interval '24 hours')""", (iid, loc, admin))
+            return cur.rowcount == 1
+
+    def replace(self, iid, loc, admin, img, th):
+        with self._c() as c, c.cursor() as cur:
+            cur.execute("""update diet_uploads set img=%s, thumb=%s, mime='image/jpeg'
+                           where id=%s and location_name=%s and (%s or created_at > now() - interval '24 hours')""",
+                        (img, th, iid, loc, admin))
+            return cur.rowcount == 1
+
+
+_store = None
+_lock = threading.Lock()
+
+
+def _works(kw) -> bool:
+    try:
+        with psycopg.connect(connect_timeout=6, prepare_threshold=None, **kw) as c:
+            c.execute("select 1")
+        return True
+    except Exception:
+        return False
+
+
+def _find_conn():
+    first = []
+    if DATABASE_URL:
+        first.append({"conninfo": DATABASE_URL})
+    if PROJECT_REF:
+        first.append(dict(dbname="postgres", password=DB_PASSWORD, host=f"db.{PROJECT_REF}.supabase.co", port=5432, user="postgres"))
+    for kw in first:
+        if _works(kw):
+            return kw
+    if not PROJECT_REF:
+        return None
+    cands = [dict(dbname="postgres", password=DB_PASSWORD, host=f"aws-{p}-{r}.pooler.supabase.com", port=6543,
+                  user=f"postgres.{PROJECT_REF}") for r in POOLER_REGIONS for p in (0, 1)]
+    ex = cf.ThreadPoolExecutor(12)
+    futs = {ex.submit(_works, kw): kw for kw in cands}
+    try:
+        for f in cf.as_completed(futs):
+            if f.result():
+                return futs[f]
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    return None
+
+
+_down = 0
+
+
+def store():
+    """Hamesha Postgres. DB na mile to DbDown (503) — photo kahin aur save nahi hoti."""
+    global _store, _down
+    with _lock:
+        if _store is None:
+            if time.time() < _down:
+                raise DbDown()
+            kw = _find_conn() if (psycopg and (DATABASE_URL or PROJECT_REF)) else None
+            if kw:
+                try:
+                    st = Pg(kw)
+                    st.init()
+                    _store = st
+                    print("Storage: Postgres")
+                except Exception as e:
+                    print("DB init failed:", repr(e))
+            if _store is None:
+                _down = time.time() + 20         # 20 sec baad dobara try (har request par scan nahi)
+                raise DbDown()
+    return _store
+
+
+def fails(keys):
+    return store().fails(keys)
+
+
+# ---------------------------------------------------------------- handlers
+def h_access(d, req):
+    lat, lng, dev = float(d["lat"]), float(d["lng"]), str(d["dev"])[:64]
+    dh = dev_hash(dev)
+    if fails([ip_key(req), dh]) >= MAX_FAILS:
+        return {"closed": True, "blocked": True}
+    loc = match_zone(lat, lng)
+    if not loc:
+        return {"closed": True}
+    p = {"loc": loc["name"], "all": bool(loc["all_day"]), "dev": dh}
+    if not is_open(p):
+        return {"closed": True}
+    role = "none"
+    old = tok_read(d.get("tok0") or "")
+    if old and old["loc"] == p["loc"] and old["dev"] == p["dev"] and ROLE_LOC.get(old["role"]) == p["loc"]:
+        role = old["role"]
+    return {"closed": False, "role": role, "all": p["all"],
+            "tok": tok_make({**p, "role": role}), "tn": tok_make({**p, "role": "none"})}
+
+
+def h_login(d, req):
+    p = need(d, "none")
+    code = str(d.get("code", ""))[:100]
+    keys = [ip_key(req), p["dev"]]
+    st = store()
+    if st.fails(keys) >= MAX_FAILS:
+        raise ApiErr("LOCKED")
+    role = "admin" if code_ok(code, UPLOAD_CODE) else "user" if code_ok(code, USER_CODE) else None
+    if role is not None and p["loc"] != ROLE_LOC[role]:
+        role = None
+    if role is None:
+        st.add_fail(keys)
+        n = st.fails(keys)
+        return {"ok": False, "left": max(0, MAX_FAILS - n), "locked": n >= MAX_FAILS}
+    st.clear_fails(keys)
+    return {"ok": True, "role": role, "tok": tok_make({"loc": p["loc"], "all": p["all"], "dev": p["dev"], "role": role})}
+
+
+def h_data(d, req):
+    p = need(d, "user")
+    if not is_open(p):
+        raise ApiErr("CLOSED")
+    gal = [{"id": str(i), "meal": m, "t": t.astimezone(IST).strftime("%H:%M")}
+           for i, m, t in store().listing(p["loc"], today())]
+    return {"ok": True, "gal": gal, "win": WIN, "now": ist_min(), "role": p["role"]}
+
+
+def h_img(d, req):
+    p = need(d, "user")
+    iid = str(uuid.UUID(str(d["id"])))
+    blob = store().get(iid, p["loc"], bool(d.get("full")))
+    if blob is None:
+        raise ApiErr("NOTFOUND")
+    return {"ok": True, "mime": "image/jpeg", "b": b64e(unseal(blob, iid.encode()))}
+
+
+def _chk_img(d):
+    img, th = b64d(d["img"]), b64d(d["th"])
+    if len(img) > MAX_IMG_BYTES or len(th) > 300_000:
+        raise ApiErr("TOOBIG")
+    if img[:2] != b"\xff\xd8" or th[:2] != b"\xff\xd8":
+        raise ApiErr("NOTIMG")
+    return img, th
+
+
+def _chk_loc(d, p):
+    lat, lng = float(d["lat"]), float(d["lng"])
+    z = match_zone(lat, lng)
+    if not z or z["name"] != p["loc"]:
+        raise ApiErr("LOCATION")
+    return lat, lng
+
+
+def h_upload(d, req):
+    p = need(d, "user")
+    if p["role"] != "user":
+        raise ApiErr("DENIED")
+    img, th = _chk_img(d)
+    if not is_open(p):
+        raise ApiErr("CLOSED")
+    w = next((w for w in WIN if w["meal"] == str(d["meal"])), None)
+    if not w:
+        raise ApiErr("FAIL")
+    lat, lng = _chk_loc(d, p)
+    if not (w["o"] <= ist_min() < w["c"]):
+        raise ApiErr("TIME")
+    st, day = store(), today()
+    if st.count(p["loc"], w["meal"], day) >= w["max"]:
+        raise ApiErr("MAX")
+    uid = str(uuid.uuid4())
+    st.insert(dict(id=uid, meal=w["meal"], lat=lat, lng=lng, owner="user:" + p["loc"], loc=p["loc"], day=day,
+                   img=seal(img, uid.encode()), thumb=seal(th, uid.encode())))
+    return {"ok": True, "id": uid}
+
+
+def h_replace(d, req):
+    p = need(d, "user")                           # user 24 ghante ke andar, admin kabhi bhi
+    img, th = _chk_img(d)
+    if not is_open(p):
+        raise ApiErr("CLOSED")
+    _chk_loc(d, p)
+    iid = str(uuid.UUID(str(d["id"])))
+    if not store().replace(iid, p["loc"], p["role"] == "admin", seal(img, iid.encode()), seal(th, iid.encode())):
+        raise ApiErr("EXPIRED")
+    return {"ok": True}
+
+
+def h_delete(d, req):
+    p = need(d, "user")                           # user 24 ghante ke andar, admin kabhi bhi
+    if not store().delete(str(uuid.UUID(str(d["id"]))), p["loc"], p["role"] == "admin"):
+        raise ApiErr("EXPIRED")
+    return {"ok": True}
+
+
+ROUTES = {"access": h_access, "login": h_login, "data": h_data, "img": h_img, "upload": h_upload,
+          "replace": h_replace, "delete": h_delete}
+
+
+# ---------------------------------------------------------------- web
+@app.get("/api/pub")
+def pub():
+    return JSONResponse({"pub": SRV_PUB}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/x/{route}")
+async def api(route: str, request: Request):
+    fn = ROUTES.get(route)
+    try:
+        body = await request.json()
+        key = link_key(body["e"])
+        data = json.loads(AESGCM(key).decrypt(b64d(body["n"]), b64d(body["c"]), route.encode()))
+        if fn is None or abs(time.time() - float(data.get("ts", 0))) > 300:
+            raise ValueError
+    except Exception:
+        return JSONResponse({"err": "bad"}, status_code=400)
+    try:
+        out = await run_in_threadpool(fn, data, request)
+    except ApiErr as e:
+        out = {"ok": False, "err": str(e)}
+    except DbDown:
+        return JSONResponse({"err": "db"}, status_code=503)
+    except Exception as e:
+        print("ERR", route, repr(e))
+        out = {"ok": False, "err": "FAIL"}
+        if DEBUG:
+            out["dbg"] = repr(e)[:160]
+    n = os.urandom(12)
+    ct = AESGCM(key).encrypt(n, json.dumps(out).encode(), b"r:" + route.encode())
+    return JSONResponse({"n": b64e(n), "c": b64e(ct)}, headers={"Cache-Control": "no-store"})
+
+
+HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+           "Permissions-Policy": "geolocation=(self)",
+           "Content-Security-Policy": "default-src 'self'; img-src 'self' blob: data: https:; "
+                                      "style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'"}
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    cfg = json.dumps({"granted": GRANTED_IMG, "denied": DENIED_IMG, "dayStart": DAY_START, "dayEnd": DAY_END})
+    return HTMLResponse(PAGE.replace("__CFG__", cfg), headers=HEADERS)
+
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="hi"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1b5e20">
+<title>दैनिक आहार फोटो</title>
+<style>
+:root{--bg:#f1f6f0;--card:#fff;--tx:#16241a;--g:#2e7d32;--g2:#66bb6a;--r:#d32f2f;--mu:#6a7b6e;--bd:#e0eadf;--sh:0 6px 22px #1b3a1f18}
+@media(prefers-color-scheme:dark){:root{--bg:#0d130e;--card:#18221a;--tx:#e8f0e8;--mu:#93a596;--bd:#273429;--sh:0 6px 22px #0007}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:system-ui,-apple-system,"Noto Sans Devanagari",sans-serif;background:var(--bg);color:var(--tx);min-height:100vh}
+.wrap{max-width:780px;margin:auto;padding:0 14px 60px}
+.center{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;text-align:center;padding:20px}
+.hello{font-size:3rem;font-weight:700}.mu{color:var(--mu)}
+.e404{font-size:7rem;font-weight:800;color:var(--r);animation:pulse 1.2s infinite,shake 3s infinite}
+@keyframes pulse{50%{transform:scale(1.12);text-shadow:0 0 30px var(--r)}}
+@keyframes shake{0%,90%,100%{rotate:0deg}93%{rotate:-4deg}96%{rotate:4deg}}
+.e404t{color:var(--r);font-size:1.3rem;animation:blink 1.5s infinite}
+@keyframes blink{50%{opacity:.4}}
+.spin{width:46px;height:46px;border:5px solid #ccc;border-top-color:var(--g);border-radius:50%;animation:sp 1s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+
+/* header */
+.top{position:sticky;top:0;z-index:40;margin:0 -14px 14px;padding:16px 18px 18px;color:#fff;
+ background:linear-gradient(135deg,#1b5e20,#388e3c 60%,#66bb6a);border-radius:0 0 26px 26px;box-shadow:var(--sh);
+ display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+.top .hi{font-size:1.25rem;font-weight:700}
+.top .sub{font-size:.82rem;opacity:.9;margin-top:3px}
+.rt{display:flex;align-items:center;gap:8px}
+.badge{display:inline-block;background:#ffffff2e;border:1px solid #ffffff55;color:#fff;border-radius:20px;padding:3px 11px;font-size:.78rem;font-weight:600}
+button.ghost{background:#ffffff22;color:#fff;border:1px solid #ffffff66;width:auto;margin:0;padding:6px 12px;font-size:.82rem;border-radius:20px}
+
+/* stats */
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px;margin:0 0 14px}
+.stat{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:12px;text-align:center;box-shadow:var(--sh)}
+.stat b{display:block;font-size:1.6rem;color:var(--g)}.stat span{font-size:.78rem;color:var(--mu)}
+
+/* alerts */
+.alert{background:#ffebee;color:#b71c1c;border-left:5px solid var(--r);padding:11px 14px;margin:8px 0;border-radius:12px;font-weight:600;font-size:.92rem}
+.alert.info{background:#fff8e1;color:#8a5a00;border-color:#f9a825}
+.alert.ok{background:#e8f5e9;color:var(--g);border-color:var(--g)}
+@media(prefers-color-scheme:dark){.alert{background:#3a1c1e;color:#ff8a80}.alert.info{background:#3a3214;color:#ffd54f}.alert.ok{background:#173020;color:#81c784}}
+#toasts{position:fixed;top:10px;left:10px;right:10px;z-index:200;max-width:560px;margin:auto;pointer-events:none}
+#toasts .alert{pointer-events:auto;box-shadow:var(--sh);animation:slide .3s}
+@keyframes slide{from{transform:translateY(-14px);opacity:0}}
+
+/* meal cards */
+.card{background:var(--card);border:1px solid var(--bd);border-radius:20px;padding:16px;margin:14px 0;box-shadow:var(--sh);position:relative;overflow:hidden}
+.card:before{content:"";position:absolute;left:0;top:0;bottom:0;width:6px;background:var(--g)}
+.card.lock:before{background:#9aa5a0}.card.late:before{background:var(--r)}
+.ch{display:flex;align-items:center;gap:12px}
+.ic{width:46px;height:46px;border-radius:14px;background:#2e7d3220;display:flex;align-items:center;justify-content:center;font-size:1.6rem;flex:none}
+.ct{flex:1;min-width:0}.ct h3{margin:0;font-size:1.08rem}.ct small{color:var(--mu);font-size:.8rem}
+.cnt{font-weight:800;font-size:1.05rem;background:var(--g);color:#fff;border-radius:14px;padding:5px 12px}
+.card.lock .cnt{background:#9aa5a0}.card.late .cnt{background:var(--r)}
+.pbar{height:7px;background:var(--bd);border-radius:6px;margin:12px 0 8px;overflow:hidden}
+.pbar i{display:block;height:100%;background:linear-gradient(90deg,var(--g),var(--g2));border-radius:6px;transition:width .5s}
+.state{font-size:.82rem;color:var(--mu);margin-bottom:6px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:8px}
+.cell{position:relative;aspect-ratio:1;border-radius:14px;overflow:hidden;background:var(--bd)}
+.cell.sk:after{content:"";position:absolute;inset:0;background:linear-gradient(100deg,transparent 30%,#ffffff55 50%,transparent 70%);animation:sh 1.2s infinite}
+@keyframes sh{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+.cell img{width:100%;height:100%;object-fit:cover;display:block;cursor:zoom-in;transition:transform .25s}
+.cell img:not([src]){opacity:0}
+.cell:hover img{transform:scale(1.04)}
+.cell.empty{background:transparent;border:2px dashed #9aa5a0;display:flex;align-items:center;justify-content:center;color:#9aa5a0;font-size:1.8rem}
+.cell.empty.go{border-color:var(--g);color:var(--g);cursor:pointer}
+.cell .tm{position:absolute;top:6px;left:6px;background:#000a;color:#fff;padding:1px 7px;border-radius:10px;font-size:.7rem;z-index:2}
+.act{position:absolute;bottom:0;left:0;right:0;display:flex;background:#000b;z-index:2}
+.act button{margin:0;padding:7px;font-size:.82rem;flex:1;border-radius:0;background:transparent;width:auto}
+.act button.dl{background:#d32f2fdd}
+.mt{margin:6px 0;padding:18px;text-align:center;color:var(--mu);border:2px dashed var(--bd);border-radius:14px}
+button{background:linear-gradient(135deg,#2e7d32,#43a047);color:#fff;border:0;padding:12px 14px;border-radius:12px;font-size:1rem;font-weight:600;cursor:pointer;margin-top:12px;width:100%;transition:transform .1s,opacity .2s}
+button:active{transform:scale(.97)}
+button:disabled{background:#9aa5a0;cursor:not-allowed}
+h2.sh{margin:18px 2px 0;font-size:1.15rem}
+
+.cd{display:inline-block;margin:2px 0 8px;padding:6px 14px;border-radius:20px;font-weight:700;font-size:.88rem;background:#2e7d3222;color:var(--g)}
+.cd.s0{background:#f9a82522;color:#b77700}.cd.s2{background:#9aa5a022;color:var(--mu)}
+.cd.hot{background:#d32f2f22;color:var(--r);animation:blink 1s infinite}
+/* login */
+.lg{background:var(--card);padding:28px 24px;border-radius:24px;box-shadow:var(--sh);width:min(92vw,390px);border:1px solid var(--bd)}
+.lg .lo{font-size:3rem}.lg h2{margin:4px 0 4px}
+input.code{width:100%;padding:14px;font-size:1.2rem;text-align:center;border-radius:14px;border:2px solid var(--g);background:var(--bg);color:var(--tx);letter-spacing:.2em;outline:0;margin-top:10px}
+input.code:focus{box-shadow:0 0 0 4px #43a04733}
+
+/* overlays */
+.ov{position:fixed;inset:0;background:#000c;display:none;flex-direction:column;align-items:center;justify-content:center;z-index:120;color:#fff;text-align:center;padding:20px}
+.ov img{max-width:min(80vw,320px);max-height:55vh;border-radius:20px;animation:pop .35s}
+.ov.no img{animation:pop .35s,shk .5s .35s}
+@keyframes pop{from{transform:scale(.4);opacity:0}}
+@keyframes shk{25%{transform:translateX(-12px)}75%{transform:translateX(12px)}}
+#zoom{background:#000e}#zoom img{max-width:96vw;max-height:84vh;border-radius:12px}
+#zoom .x{position:absolute;top:14px;right:14px;width:42px;height:42px;border-radius:50%;background:#ffffff26;color:#fff;font-size:1.3rem;margin:0;padding:0;display:flex;align-items:center;justify-content:center}
+#pop{position:fixed;inset:0;background:#000b;display:none;align-items:center;justify-content:center;z-index:99}
+#pop>div{background:var(--card);max-width:380px;margin:16px;padding:24px;border-radius:22px;border:3px solid var(--r);text-align:center}
+#pop h2{color:var(--r);margin:0 0 8px}
+#bar{height:5px;background:var(--r);width:100%;margin-top:14px;transform-origin:left;border-radius:4px}
+#bar.go{animation:shrink 4s linear forwards}
+@keyframes shrink{to{transform:scaleX(0)}}
+#up{position:fixed;left:0;right:0;bottom:0;background:linear-gradient(135deg,#1b5e20,#43a047);color:#fff;text-align:center;padding:14px;display:none;z-index:150;border-radius:22px 22px 0 0;box-shadow:0 -6px 24px #0004}
+#up .pg{height:6px;background:#ffffff40;border-radius:4px;margin:10px auto 0;max-width:420px;overflow:hidden}
+#up .pg i{display:block;height:100%;background:#fff;width:0;transition:width .3s}
+#up .pv{display:flex;gap:8px;justify-content:center;margin-top:10px}
+#up .pv img{width:60px;height:60px;object-fit:cover;border-radius:10px;border:2px solid #fff}
+</style></head><body>
+<div id="toasts"></div>
+<div id="app"><div class="center"><div class="spin"></div><p>लोड हो रहा है…</p></div></div>
+<input type="file" id="fi" accept="image/*" hidden>
+<div id="pop"><div><h2>⚠️ ज़रूरी सूचना</h2>
+<p>कृपया <b>सेल्फी या कोई भी निजी फोटो अपलोड न करें</b>।<br>केवल खाने की <b>डिश (थाली / पकवान)</b> की साफ़ फोटो ही अपलोड करें।</p>
+<p class="mu" id="cd"></p><button onclick="goPick()">✅ समझ गया — फोटो चुनें</button><div id="bar"></div></div></div>
+<div id="up"></div>
+<div id="fl" class="ov"><img id="flimg" alt=""><h2 id="fltx"></h2></div>
+<div id="zoom" class="ov" onclick="closeZoom()"><button class="x" onclick="closeZoom()">✕</button><img id="zimg" alt=""></div>
+<script>window.CFG=__CFG__;</script>
+<script>
+const CFG=window.CFG,$=id=>document.getElementById(id),app=$("app");
+const LBL={breakfast:"नाश्ता",lunch:"दोपहर का खाना",snack:"शाम का नाश्ता",dinner:"रात का खाना"};
+const ICO={breakfast:"🥣",lunch:"🍛",snack:"🍪",dinner:"🍽️"};
+const ERR={LOCATION:"🚫 यह लोकेशन मान्य नहीं है, फोटो सेव नहीं हुई",TIME:"⏰ अपलोड का समय समाप्त हो चुका है",MAX:"❌ इस भोजन की अधिकतम फोटो पूरी हो चुकी हैं",
+ EXPIRED:"❌ 24 घंटे से ज़्यादा हो गए, बदलाव नहीं हो सकता",TOOBIG:"❌ फोटो बहुत बड़ी है",NOTIMG:"❌ सिर्फ फोटो अपलोड करें",CLOSED:"⏰ अभी साइट बंद है",
+ SESSION:"🔐 सेशन खत्म, पेज दोबारा खोलें",DENIED:"🔒 यह काम आपके लिए अनुमत नहीं है",FAIL:"❌ सेव नहीं हो सका, फिर कोशिश करें"};
+const SVG_OK='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"><circle cx="100" cy="100" r="92" fill="#2e7d32"/><circle cx="100" cy="100" r="78" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="4"/><path d="M56 104l30 30 60-68" fill="none" stroke="#fff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const SVG_NO='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"><circle cx="100" cy="100" r="92" fill="#d32f2f"/><rect x="62" y="92" width="76" height="58" rx="10" fill="#fff"/><path d="M76 92V76a24 24 0 0148 0v16" fill="none" stroke="#fff" stroke-width="12"/><path d="M90 108l20 26M110 108l-20 26" stroke="#d32f2f" stroke-width="9" stroke-linecap="round"/></svg>';
+const svgUri=s=>"data:image/svg+xml;utf8,"+encodeURIComponent(s);
+const PIC_OK=CFG.granted||svgUri(SVG_OK),PIC_NO=CFG.denied||svgUri(SVG_NO);
+
+/* ---------- ECDH(P-256) + AES-256-GCM ---------- */
+const enc=s=>new TextEncoder().encode(s),dec=b=>new TextDecoder().decode(b);
+const b64e=u=>{u=new Uint8Array(u);let s="";for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return btoa(s)};
+const b64d=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+let SPUB=null;
+async function srvPub(){if(!SPUB){const j=await (await fetch("/api/pub",{cache:"no-store"})).json();
+  SPUB=await crypto.subtle.importKey("raw",b64d(j.pub),{name:"ECDH",namedCurve:"P-256"},false,[])}return SPUB}
+async function call(route,obj){
+  const kp=await crypto.subtle.generateKey({name:"ECDH",namedCurve:"P-256"},true,["deriveBits"]);
+  const bits=await crypto.subtle.deriveBits({name:"ECDH",public:await srvPub()},kp.privateKey,256);
+  const hk=await crypto.subtle.importKey("raw",bits,"HKDF",false,["deriveKey"]);
+  const key=await crypto.subtle.deriveKey({name:"HKDF",hash:"SHA-256",salt:new Uint8Array(0),info:enc("dietphoto-v1")},hk,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+  const iv=crypto.getRandomValues(new Uint8Array(12));obj.ts=Math.floor(Date.now()/1000);
+  const ct=await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:enc(route)},key,enc(JSON.stringify(obj)));
+  const epk=await crypto.subtle.exportKey("raw",kp.publicKey);
+  const r=await fetch("/api/x/"+route,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({e:b64e(epk),n:b64e(iv),c:b64e(ct)})});
+  let j;try{j=await r.json()}catch(e){throw new Error("net")}
+  if(!j.c)throw new Error(j.err||"bad");
+  return JSON.parse(dec(await crypto.subtle.decrypt({name:"AES-GCM",iv:b64d(j.n),additionalData:enc("r:"+route)},key,b64d(j.c))));
+}
+
+/* ---------- state / helpers ---------- */
+let S={tok:"",tn:"",role:"none",win:[],gal:[],lat:0,lng:0},act=null,busy=false,timers=[];
+const mm=()=>{const p=new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit",hour12:false}).formatToParts(new Date());return(+p.find(x=>x.type=="hour").value%24)*60+ +p.find(x=>x.type=="minute").value};
+const istTime=()=>new Date().toLocaleTimeString("hi-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit"});
+const fmt=m=>{const h=Math.floor(m/60),a=h>=12?"PM":"AM";return(h%12||12)+":"+String(m%60).padStart(2,"0")+" "+a};
+const inWin=(m,x)=>m>=x.o&&m<x.c;
+function dev(){let d=localStorage.getItem("dev");if(!d){d=crypto.randomUUID();localStorage.setItem("dev",d)}return d}
+function greet(m){return m<720?"🌅 सुप्रभात":m<1020?"☀️ शुभ दोपहर":m<1260?"🌇 शुभ संध्या":"🌙 शुभ रात्रि"}
+function toast(msg,cls){const b=$("toasts"),d=document.createElement("div");d.className="alert "+(cls||"");d.textContent=msg;b.prepend(d);setTimeout(()=>d.remove(),6500)}
+const helloWorld=()=>app.innerHTML='<div class="center"><div class="hello">Hello World</div></div>';
+const show404=()=>{timers.forEach(clearInterval);app.innerHTML='<div class="center"><div class="e404">404</div><div class="e404t">यह पेज उपलब्ध नहीं है</div><p class="mu">कृपया रिफ्रेश न करें।</p></div>'};
+const showBlock=()=>{timers.forEach(clearInterval);document.body.style.background="#2a0808";
+  app.innerHTML='<div class="center"><div class="e404">404</div><div class="e404t">⛔ एक्सेस ब्लॉक — बहुत ज़्यादा गलत कोशिशें</div></div>'};
+const showErr=t=>app.innerHTML='<div class="center"><h2>⚠️ '+t+'</h2><p class="mu">थोड़ी देर बाद फिर कोशिश करें।</p></div>';
+function refreshBlocked(){try{let r=JSON.parse(localStorage.getItem("rc")||"null");
+  if(!r||Date.now()>r.exp){const m=mm(),w=m<450?450-m:1440-m+450;r={n:0,exp:Date.now()+w*60000}}
+  r.n++;localStorage.setItem("rc",JSON.stringify(r));return r.n>10}catch(e){return false}}
+const getPos=()=>new Promise((res,rej)=>navigator.geolocation?navigator.geolocation.getCurrentPosition(res,rej,{enableHighAccuracy:true,timeout:15000}):rej());
+
+/* ---------- login ---------- */
+function flash(ok,msg,ms){return new Promise(r=>{const o=$("fl");o.className="ov"+(ok?"":" no");$("flimg").src=ok?PIC_OK:PIC_NO;$("fltx").textContent=msg;o.style.display="flex";setTimeout(()=>{o.style.display="none";r()},ms)})}
+function showLogin(){app.innerHTML=`<div class="center"><div class="lg"><div class="lo">🥗</div><h2>लॉगिन करें</h2><p class="mu">अपना कोड दर्ज करें</p>
+ <input class="code" id="cin" type="password" autocomplete="off" placeholder="••••••" onkeydown="if(event.key==='Enter')doLogin()">
+ <button onclick="doLogin()">🔐 लॉगिन</button></div></div>`;$("cin").focus()}
+async function tryCode(code){
+  try{const r=await call("login",{tok:S.tok,code});
+    if(r.ok){S.tok=r.tok;S.role=r.role;sessionStorage.setItem("tk",r.tok);return true}
+    if(r.err==="LOCKED"||r.locked){await flash(false,"⛔ एक्सेस ब्लॉक",1200);showBlock();return "blocked"}
+    await flash(false,"❌ लॉगिन नहीं हो सका"+(r.left!=null?" — बचे प्रयास: "+r.left:""),2500);return false}
+  catch(e){await flash(false,"❌ सर्वर से जवाब नहीं मिला",2000);return false}}
+async function doLogin(){const v=$("cin").value.trim();if(!v)return;const ok=await tryCode(v);
+  if(ok===true){await flash(true,"✅ लॉगिन सफल",1500);enter()}else if(ok===false){$("cin").value="";$("cin").focus()}}
+function logout(){S.tok=S.tn;S.role="none";sessionStorage.removeItem("tk");timers.forEach(clearInterval);S.gal=[];
+  IC.forEach(u=>URL.revokeObjectURL(u));IC.clear();showLogin()}
+
+/* ---------- data / images: SAB DB se fetch hota hai ---------- */
+/* Photo sirf DB me rehti hai. Browser me sirf is page ki memory (IC) me thumbnail blob rehta hai (reload/logout par khatam),
+   localStorage/sessionStorage/cache me kabhi nahi. */
+const IC=new Map();let q=[],run=0;
+async function loadData(){const r=await call("data",{tok:S.tok});if(!r.ok)throw new Error(r.err);S.gal=r.gal;S.win=r.win;
+  const ids=new Set(r.gal.map(g=>g.id));IC.forEach((u,k)=>{if(!ids.has(k)){URL.revokeObjectURL(u);IC.delete(k)}})}
+function setImg(id,u){document.querySelectorAll('img[data-id="'+id+'"]').forEach(i=>{i.onload=()=>i.parentElement.classList.remove("sk");i.src=u})}
+function pump(){while(run<4&&q.length){const id=q.shift();run++;
+  call("img",{tok:S.tok,id}).then(r=>{if(!r.ok)return;const u=URL.createObjectURL(new Blob([b64d(r.b)],{type:r.mime}));IC.set(id,u);setImg(id,u)})
+   .catch(()=>{}).finally(()=>{run--;pump()})}}
+function hydrate(){const need=new Set();document.querySelectorAll("img[data-id]").forEach(i=>{const id=i.dataset.id;IC.has(id)?setImg(id,IC.get(id)):need.add(id)});q=[...need];pump()}
+async function zoom(id){try{toast("⏳ फोटो खुल रही है…");const r=await call("img",{tok:S.tok,id,full:1});if(!r.ok)return;
+  const u=URL.createObjectURL(new Blob([b64d(r.b)],{type:r.mime})),z=$("zoom");z.dataset.u=u;$("zimg").src=u;z.style.display="flex"}catch(e){}}
+function closeZoom(){const z=$("zoom");z.style.display="none";if(z.dataset.u){URL.revokeObjectURL(z.dataset.u);z.dataset.u=""}$("zimg").removeAttribute("src")}
+
+/* ---------- screens ---------- */
+const mine=k=>S.gal.filter(g=>g.meal===k);
+const thumb=g=>`<img data-id="${g.id}" alt="" onclick="zoom('${g.id}')">`;
+const ss=()=>{const p=new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false}).formatToParts(new Date());const g=t=>+p.find(x=>x.type==t).value;return(g("hour")%24)*3600+g("minute")*60+g("second")};
+const dur=s=>{const h=Math.floor(s/3600),mi=Math.floor(s%3600/60),se=s%60;return(h?h+" घंटे ":"")+mi+" मिनट "+String(se).padStart(2,"0")+" सेकंड"};
+/* har section me live (chalta hua) timer: abhi band / chalu / khatam sab dikhata hai */
+function tick(){const t=ss();document.querySelectorAll(".cd").forEach(e=>{const o=+e.dataset.o*60,c=+e.dataset.c*60,st=t<o?0:t<c?1:2;
+  if(st!==+e.dataset.st&&!busy){render();return}
+  e.className="cd s"+st+(st===1&&c-t<=300?" hot":"");
+  e.textContent=st===1?"⏳ बाकी समय: "+dur(c-t):st===0?"⏰ शुरू होने में: "+dur(o-t):"🔒 समय समाप्त"})}
+function render(){
+  if(busy)return;const m=mm();
+  if(m<CFG.dayStart||m>CFG.dayEnd)return show404();
+  if(!S.all&&!S.win.some(x=>inWin(m,x)))return show404();
+  const adm=S.role==="admin",usr=S.role==="user";let rem="",top="";
+  if(adm){
+    top=`<div class="stats"><div class="stat"><b>${S.gal.length}</b><span>कुल फोटो (आज)</span></div>`+
+      S.win.map(x=>`<div class="stat"><b>${mine(x.meal).length}</b><span>${ICO[x.meal]} ${LBL[x.meal]}</span></div>`).join("")+`</div>
+      <button class="ghost" style="background:var(--g);border:0;width:100%;padding:10px;margin:0 0 4px" onclick="reload()">🔄 रिफ्रेश करें</button>`;
+  }else if(usr){
+    S.win.forEach(x=>{const c=mine(x.meal).length,n=LBL[x.meal];
+      if(inWin(m,x)&&c<x.min)rem+=`<div class="alert">❗ ${n}: अभी अपलोड का समय है — कम से कम ${x.min} फोटो चाहिए (${c} हुई), ${x.c-m} मिनट बाकी।</div>`;
+      else if(m>=x.c&&c<x.min)rem+=`<div class="alert">🚫 ${n}: समय निकल गया, ज़रूरी ${x.min} फोटो अपलोड नहीं हुईं।</div>`});
+    const nx=S.win.find(x=>m<x.o);if(nx)rem+=`<div class="alert info">🔔 अगला रिमाइंडर: ${LBL[nx.meal]} — ${fmt(nx.o)} से ${fmt(nx.c)}${nx.o-m<=60?` (${nx.o-m} मिनट में शुरू)`:""}</div>`;
+  }
+  const secs=`<h2 class="sh">${adm?"🖼️ आज की सभी फोटो":"📤 अपलोड सेक्शन"}</h2>`+S.win.map(x=>{
+    const ms=mine(x.meal),c=ms.length,open=inWin(m,x),full=c>=x.max,st=open?1:m<x.o?0:2;
+    const cls=open?"":(m>=x.c&&c<x.min?"late":"lock"),pct=Math.min(100,Math.round(c/x.max*100));
+    /* बदलें + हटाएँ: user 24 घंटे के अंदर, admin कभी भी (server check करता है) */
+    let cells=ms.map(p=>`<div class="cell sk">${thumb(p)}<span class="tm">${p.t}</span><div class="act"><button onclick="rep('${p.id}','${x.meal}')">🔄 बदलें</button><button class="dl" onclick="del('${p.id}')">🗑 हटाएँ</button></div></div>`).join("");
+    if(usr)for(let i=c;i<x.max;i++)cells+=`<div class="cell empty ${open?"go":""}" ${open?`onclick="add('${x.meal}')"`:""}>＋</div>`;
+    const body=cells?`<div class="grid3">${cells}</div>`:`<div class="mt">अभी कोई फोटो नहीं</div>`;
+    const btn=usr?`<button ${(!open||full)?"disabled":""} onclick="add('${x.meal}')">${!open?"🔒 अपलोड बंद":full?"✅ सीमा पूरी":"📷 फोटो जोड़ें"}</button>`:"";
+    return `<section class="card ${cls}"><div class="ch"><div class="ic">${ICO[x.meal]}</div><div class="ct"><h3>${LBL[x.meal]}</h3><small>⏰ ${fmt(x.o)} – ${fmt(x.c)} • ${x.min===x.max?`ठीक ${x.min}`:`${x.min}–${x.max}`} फोटो</small></div><div class="cnt">${c}/${x.max}</div></div>
+     <div class="pbar"><i style="width:${pct}%"></i></div><span class="cd" data-o="${x.o}" data-c="${x.c}" data-st="${st}"></span>${body}${btn}</section>`}).join("");
+  app.innerHTML=`<div class="wrap"><header class="top"><div><div class="hi">${greet(m)}</div><div class="sub">🕒 ${istTime()} • 📍 लोकेशन सत्यापित ✅</div></div>
+   <div class="rt"><span class="badge">${adm?"👑 Admin":"👤 User"}</span><button class="ghost" onclick="logout()">बाहर</button></div></header>
+   ${top}${rem}${secs}</div>`;
+  hydrate();tick();
+}
+async function reload(){try{await loadData();render();toast("✅ ताज़ा हो गया","ok")}catch(e){toast(ERR.FAIL)}}
+
+/* ---------- popup ---------- */
+let popT=null,cdT=null;
+const POP_S=4;
+function openPop(){const pop=$("pop"),bar=$("bar");let s=POP_S;pop.style.display="flex";bar.classList.remove("go");void bar.offsetWidth;bar.classList.add("go");
+  const tick=()=>$("cd").textContent=`${s} सेकंड में फोटो चुनने की विंडो अपने-आप खुल जाएगी`;tick();clearInterval(cdT);clearTimeout(popT);
+  cdT=setInterval(()=>{s--;if(s>0)tick()},1000);popT=setTimeout(goPick,POP_S*1000)}
+function closePop(){$("pop").style.display="none";clearInterval(cdT);clearTimeout(popT)}
+function goPick(){closePop();const f=$("fi");f.multiple=act&&act.type==="add";f.value="";f.click()}
+const add=k=>{act={type:"add",meal:k};openPop()};
+const rep=(id,k)=>{act={type:"replace",id,meal:k};openPop()};
+async function del(id){if(!confirm("क्या आप यह फोटो हटाना चाहते हैं?"))return;
+  let ok=false,er="EXPIRED";try{const r=await call("delete",{tok:S.tok,id});ok=r.ok;if(!ok)er=r.err||"EXPIRED"}catch(e){er="FAIL"}
+  if(ok){const u=IC.get(id);if(u){URL.revokeObjectURL(u);IC.delete(id)}}
+  await loadData();render();ok?toast("🗑 फोटो हटा दी गई","ok"):toast(ERR[er]||ERR.FAIL)}
+
+/* ---------- upload: browser me chhoti JPEG -> server -> DB (encrypted) ---------- */
+async function shrink(file,max,qlt){const bmp=await createImageBitmap(file);const sc=Math.min(1,max/Math.max(bmp.width,bmp.height));
+  const c=document.createElement("canvas");c.width=Math.round(bmp.width*sc);c.height=Math.round(bmp.height*sc);c.getContext("2d").drawImage(bmp,0,0,c.width,c.height);
+  return new Promise(r=>c.toBlob(r,"image/jpeg",qlt))}
+$("fi").addEventListener("change",async e=>{
+  let files=[...e.target.files];const a=act;act=null;if(!files.length||!a||S.role==="none")return;
+  const meal=S.win.find(x=>x.meal===a.meal),m=mm(),isRep=a.type==="replace";
+  if(!isRep){
+    if(S.role!=="user")return;
+    if(!inWin(m,meal))return toast("⏰ इस समय अपलोड बंद है");
+    const left=meal.max-mine(meal.meal).length;if(left<=0)return toast(`❌ ${LBL[meal.meal]} के लिए अधिकतम ${meal.max} फोटो ही हो सकती हैं`);
+    if(files.length>left){toast(`⚠️ ${LBL[meal.meal]} में केवल ${left} फोटो और जोड़ सकते हैं`);files=files.slice(0,left)}
+  }else files=files.slice(0,1);
+  busy=true;const up=$("up");up.style.display="block";
+  const urls=files.map(f=>URL.createObjectURL(f)),pv='<div class="pv">'+urls.map(u=>`<img src="${u}" alt="">`).join("")+"</div>";
+  const msgs=[];let ok=0;
+  for(let i=0;i<files.length;i++){const f=files[i];
+    up.innerHTML=`<div>⏳ सेव हो रही है… ${i+1}/${files.length}</div><div class="pg"><i style="width:${Math.round(i/files.length*100+8)}%"></i></div>`+pv;
+    if(!f.type.startsWith("image/")){msgs.push("❌ सिर्फ फोटो अपलोड करें: "+f.name);continue}
+    try{let full=await shrink(f,1280,.72);if(full.size>1.2e6)full=await shrink(f,1024,.5);const th=await shrink(f,320,.6);
+      const body={tok:S.tok,lat:S.lat,lng:S.lng,img:b64e(await full.arrayBuffer()),th:b64e(await th.arrayBuffer())};
+      if(isRep)body.id=a.id;else body.meal=meal.meal;
+      const r=await call(isRep?"replace":"upload",body);
+      if(r.ok){ok++;if(isRep){const u=IC.get(a.id);if(u){URL.revokeObjectURL(u);IC.delete(a.id)}}}
+      else msgs.push((ERR[r.err]||ERR.FAIL)+"")}catch(x){msgs.push("❌ सेव नहीं हो सकी: "+f.name)}}
+  up.style.display="none";urls.forEach(u=>URL.revokeObjectURL(u));busy=false;
+  try{await loadData()}catch(e){}render();msgs.forEach(t=>toast(t));if(ok)toast(isRep?"✅ फोटो बदल दी गई":`✅ ${ok} फोटो सेव हो गई`,"ok")});
+
+/* ---------- start ---------- */
+async function enter(){try{await loadData()}catch(e){return e.message==="CLOSED"?show404():showErr("डेटा लोड नहीं हुआ")}render();
+  timers.forEach(clearInterval);timers=[setInterval(tick,1000),setInterval(render,30000),setInterval(async()=>{if(!busy&&S.role!=="none"){try{await loadData();render()}catch(e){if(e.message==="CLOSED")show404()}}},60000)]}
+(async function init(){
+  if(refreshBlocked())return helloWorld();
+  const m=mm();if(m<CFG.dayStart||m>CFG.dayEnd)return show404();
+  let pos;try{pos=(await getPos()).coords}catch(e){return show404()}
+  S.lat=pos.latitude;S.lng=pos.longitude;
+  let r;try{r=await call("access",{lat:S.lat,lng:S.lng,dev:dev(),tok0:sessionStorage.getItem("tk")||""})}
+  catch(e){return e.message==="db"?showErr("सर्वर से कनेक्ट नहीं हो पा रहा"):show404()}
+  if(r.closed)return r.blocked?showBlock():show404();
+  S.tok=r.tok;S.tn=r.tn;S.role=r.role;S.all=r.all;
+  S.role==="none"?showLogin():enter();
+})();
+</script></body></html>
+"""
