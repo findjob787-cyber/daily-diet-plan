@@ -1,4 +1,4 @@
 fastapi
 uvicorn
 cryptography
-psycopg[binary]
+pymongo[srv]
