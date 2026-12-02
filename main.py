@@ -13,13 +13,13 @@ import urllib.request, urllib.parse
 import concurrent.futures as cf
 from datetime import datetime, timezone, timedelta
 
-try:
-    import psycopg            # optional: DB na ho to app memory storage se chalta hai
-except ImportError:
-    psycopg = None
+from pymongo import MongoClient, ASCENDING, DESCENDING
+from pymongo.errors import CollectionInvalid
+from bson.binary import Binary
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -27,10 +27,11 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives import serialization
 
 # ===================== SETTINGS =====================
-# Photos SIRF Postgres DB me save hoti hain (memory / session / browser me kabhi nahi). DB na ho to upload nahi hoga.
-DATABASE_URL = ""               # << apna NAYA Postgres URL yahan paste karo (postgresql://user:pass@host:port/postgres). Khaali = PROJECT_REF + password se Supabase auto-find
-PROJECT_REF = "quwxmvicdymjkattoqfv"
-DB_PASSWORD = "rohit@9211#$"
+# Photos SIRF MongoDB me save hoti hain (memory / session / browser me kabhi nahi). DB na ho to upload nahi hoga.
+MONGO_URL = "mongodb+srv://findjob362_db_user:T5tBHIA8QAqWNdHE@cluster0.nekxocc.mongodb.net/"
+DB_NAME = "daily-diet-plan"          # database (run time par apne-aap ban jaata hai)
+COL_UPLOADS = "uploads"              # photos (collection run time par ban jaati hai)
+COL_LOGIN = "login_attempts"         # galat login try (collection run time par ban jaati hai)
 
 USER_CODE = "RP@#123"      # user (upload)
 UPLOAD_CODE = "PR@#321"    # admin (sab photo dekhe + delete)
@@ -47,13 +48,10 @@ DAY_START, DAY_END = 420, 1439
 MAX_FAILS, LOCK_MIN = 3, 30     # 3 galat try -> 30 min ke liye red 404 (block)
 TOKEN_TTL = 12 * 3600
 MAX_IMG_BYTES = 3 * 1024 * 1024
-SCHEMA_V = "v4"
-POOLER_REGIONS = ["ap-south-1", "ap-southeast-1", "ap-southeast-2", "ap-northeast-1", "ap-northeast-2",
-                  "us-east-1", "us-east-2", "us-west-1", "us-west-2", "ca-central-1", "sa-east-1",
-                  "eu-west-1", "eu-west-2", "eu-west-3", "eu-central-1", "eu-central-2", "eu-north-1"]
 # ====================================================
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+print("APP VERSION k: legacy-key decrypt + IMG DECRYPT FAIL log")   # startup par ye line dikhe to naya code chal raha hai
 IST = timezone(timedelta(hours=5, minutes=30))
 b64e = lambda b: base64.b64encode(b).decode()
 b64d = lambda s: base64.b64decode(s)
@@ -86,9 +84,19 @@ def seal(data: bytes, aad: bytes) -> bytes:
     return n + AESGCM(DATA_KEY).encrypt(n, data, aad)
 
 
+# Purani APP_SECRET se save hui photos bhi padhne ke liye (secret badalne se pehle ki photos recover ho jaati hain)
+LEGACY_SECRETS = ("change-me::rohit@9211#$", "change-me-please")
+LEGACY_KEYS = [HKDF(hashes.SHA256(), 32, None, b"data-at-rest").derive(x.encode()) for x in LEGACY_SECRETS]
+
+
 def unseal(blob, aad: bytes) -> bytes:
     blob = bytes(blob)
-    return AESGCM(DATA_KEY).decrypt(blob[:12], blob[12:], aad)
+    for k in [DATA_KEY] + LEGACY_KEYS:
+        try:
+            return AESGCM(k).decrypt(blob[:12], blob[12:], aad)
+        except InvalidTag:
+            continue
+    raise InvalidTag()
 
 
 def dev_hash(dev: str) -> str:
@@ -142,7 +150,7 @@ def need(d, role):
 # ---------------------------------------------------------------- rules (sab code me, DB se kuch match nahi hota)
 # Location: sirf coordinates ka circle code me. Areraj zone = Areraj + Bettiah/Champaran area, sirf Bihar.
 ZONES = [  # (naam, lat, lng, radius_km, all_day)
-    ("Punjab", 30.9, 75.85, 200, True),      # admin zone: poora Punjab (Mohali sahit)
+    ("Punjab", 30.7046, 76.7179, 25, True),  # admin zone: Punjab ka Mohali district (sirf geocoder band ho tab ye circle chalta hai)
     ("Areraj", 26.68, 84.60, 70, False),     # user zone: Areraj + Bettiah district area, Bihar
 ]
 BIHAR_BOX = (24.2, 27.6, 83.3, 88.3)         # lat_min, lat_max, lng_min, lng_max  (Areraj zone sirf Bihar ke andar)
@@ -174,7 +182,8 @@ def coord_zone(lat, lng):
 # phir naam se match karta hai. Coordinates ka circle sirf tab chalta hai jab geocoder se jawab hi na aaye.
 AREARAJ_STATE = "bihar"
 AREARAJ_DISTRICTS = ("champaran", "bettiah", "motihari")      # West/East (Purbi/Paschim) Champaran, Bettiah, Motihari
-ADMIN_STATE = "punjab"                                         # Punjab (Mohali sahit) — country India
+ADMIN_STATE = "punjab"                                         # Punjab, country India
+ADMIN_DISTRICTS = ("mohali", "sahibzada ajit singh", "sas nagar", "ajitgarh")   # sirf Mohali district
 _GEO = {}
 
 
@@ -208,7 +217,7 @@ def match_zone(lat, lng):
         return None
     if g["state"] == AREARAJ_STATE and any(w in g["district"] for w in AREARAJ_DISTRICTS):
         return {"name": "Areraj", "all_day": False}
-    if g["state"] == ADMIN_STATE:
+    if g["state"] == ADMIN_STATE and any(w in g["district"] for w in ADMIN_DISTRICTS):
         return {"name": "Punjab", "all_day": True}
     return None
 
@@ -222,166 +231,108 @@ def is_open(p):
     return (DAY_START <= m <= DAY_END) if p["all"] else any(w["o"] <= m < w["c"] for w in WIN)
 
 
+def scope(p):
+    """Photos kis location ki dekhni/hatani hain: admin (Punjab se) user-zone (Areraj) ki saari photos dekhta hai."""
+    return USER_LOC if p["role"] == "admin" else p["loc"]
+
+
 def ip_key(req):
     ip = (req.headers.get("x-forwarded-for", "") or "x").split(",")[0].strip()
     return hmac.new(SIGN_KEY, ("ip:" + ip).encode(), hashlib.sha256).hexdigest()[:32]
 
 
-# ---------------------------------------------------------------- storage (Postgres ya memory)
-SQL_INIT = r"""
-create table if not exists diet_uploads(
-  id uuid primary key,
-  meal text not null,
-  latitude float8, longitude float8,
-  device_id text, location_name text, created_day date,
-  img bytea, thumb bytea, mime text default 'image/jpeg',
-  created_at timestamptz not null default now());
-alter table diet_uploads add column if not exists img bytea;
-alter table diet_uploads add column if not exists thumb bytea;
-alter table diet_uploads add column if not exists mime text default 'image/jpeg';
-alter table diet_uploads add column if not exists location_name text;
-alter table diet_uploads add column if not exists created_day date;
-alter table diet_uploads add column if not exists device_id text;
--- purane DB-trigger (jo DB se location match karte the) hata do: ab sab check code me hota hai
-drop trigger if exists trg_check_upload on diet_uploads;
-drop trigger if exists trg_check_location on diet_uploads;
-create index if not exists diet_uploads_loc_day on diet_uploads(location_name, created_day);
-create table if not exists login_attempts(k text not null, at timestamptz not null default now());
-create index if not exists login_attempts_k on login_attempts(k, at);
-"""
+# ---------------------------------------------------------------- storage (MongoDB)
+class Mongo:
+    kind = "mongodb"
 
-
-class Pg:
-    kind = "postgres"
-
-    def __init__(self, kw):
-        self.kw = kw
-
-    def _c(self):
-        return psycopg.connect(connect_timeout=8, prepare_threshold=None, **self.kw)
+    def __init__(self, url):
+        self.cl = MongoClient(url, serverSelectionTimeoutMS=8000, tz_aware=True)
+        self.db = self.cl[DB_NAME]
 
     def init(self):
-        with self._c() as c, c.cursor() as cur:
-            cur.execute("select pg_advisory_xact_lock(727272)")
-            cur.execute(SQL_INIT)
+        self.cl.admin.command("ping")
+        have = set(self.db.list_collection_names())
+        for name in (COL_UPLOADS, COL_LOGIN):          # collections run time par banti hain
+            if name not in have:
+                try:
+                    self.db.create_collection(name)
+                    print("collection created:", DB_NAME + "." + name)
+                except CollectionInvalid:
+                    pass
+        self.up, self.lg = self.db[COL_UPLOADS], self.db[COL_LOGIN]
+        self.up.create_index([("loc", ASCENDING), ("day", ASCENDING), ("meal", ASCENDING)])
+        self.up.create_index([("at", DESCENDING)])
+        self.lg.create_index([("k", ASCENDING), ("at", ASCENDING)])
+        self.lg.create_index("at", expireAfterSeconds=86400)      # purani galat tries apne-aap hat jaati hain
+
+    @staticmethod
+    def _now():
+        return datetime.now(timezone.utc)
 
     def add_fail(self, keys):
-        with self._c() as c, c.cursor() as cur:
-            cur.execute("delete from login_attempts where at < now() - interval '1 day'")
-            cur.executemany("insert into login_attempts(k) values (%s)", [(k,) for k in keys])
+        self.lg.insert_many([{"k": k, "at": self._now()} for k in keys])
 
     def fails(self, keys):
-        with self._c() as c, c.cursor() as cur:
-            cur.execute("""select coalesce(max(n),0) from (select count(*) n from login_attempts
-                           where k = any(%s) and at > now() - make_interval(mins => %s) group by k) t""", (keys, LOCK_MIN))
-            return cur.fetchone()[0]
+        cut = self._now() - timedelta(minutes=LOCK_MIN)
+        return max([self.lg.count_documents({"k": k, "at": {"$gt": cut}}) for k in keys] or [0])
 
     def clear_fails(self, keys):
-        with self._c() as c, c.cursor() as cur:
-            cur.execute("delete from login_attempts where k = any(%s)", (keys,))
+        self.lg.delete_many({"k": {"$in": keys}})
 
     def count(self, loc, meal, day):
-        with self._c() as c, c.cursor() as cur:
-            cur.execute("select count(*) from diet_uploads where location_name=%s and meal=%s and created_day=%s",
-                        (loc, meal, day))
-            return cur.fetchone()[0]
+        return self.up.count_documents({"loc": loc, "meal": meal, "day": str(day)})
 
     def insert(self, r):
-        with self._c() as c, c.cursor() as cur:
-            cur.execute("""insert into diet_uploads(id, meal, latitude, longitude, device_id, location_name, created_day, img, thumb, mime)
-                           values (%s,%s,%s,%s,%s,%s,%s,%s,%s,'image/jpeg')""",
-                        (r["id"], r["meal"], r["lat"], r["lng"], r["owner"], r["loc"], r["day"], r["img"], r["thumb"]))
-            cur.execute("select octet_length(img), octet_length(thumb) from diet_uploads where id=%s", (r["id"],))
-            row = cur.fetchone()
-            if not row or not row[0] or not row[1]:
-                raise ApiErr("FAIL")
-            c.commit()
+        self.up.insert_one({"_id": r["id"], "meal": r["meal"], "lat": r["lat"], "lng": r["lng"], "owner": r["owner"],
+                            "loc": r["loc"], "day": str(r["day"]), "img": Binary(r["img"]), "thumb": Binary(r["thumb"]),
+                            "mime": "image/jpeg", "at": self._now()})
+        if self.up.count_documents({"_id": r["id"], "img": {"$exists": True}}) != 1:     # sach me save hui?
+            raise ApiErr("FAIL")
 
     def listing(self, loc, day):
-        with self._c() as c, c.cursor() as cur:
-            cur.execute("""select id, meal, created_at from diet_uploads
-                           where location_name=%s and created_day=%s and img is not null
-                           order by created_at desc limit 300""", (loc, day))
-            return [(str(i), m, t) for i, m, t in cur.fetchall()]
+        cur = self.up.find({"loc": loc, "day": str(day), "img": {"$exists": True}}, {"meal": 1, "at": 1}) \
+                     .sort("at", DESCENDING).limit(300)
+        return [(str(d["_id"]), d["meal"], d["at"]) for d in cur]
 
     def get(self, iid, loc, full):
-        with self._c() as c, c.cursor() as cur:
-            cur.execute(f"select {'img' if full else 'thumb'} from diet_uploads where id=%s and location_name=%s", (iid, loc))
-            r = cur.fetchone()
-        return bytes(r[0]) if r and r[0] is not None else None
+        f = "img" if full else "thumb"
+        d = self.up.find_one({"_id": iid, "loc": loc}, {f: 1})
+        return bytes(d[f]) if d and d.get(f) is not None else None
+
+    def _flt(self, iid, loc, admin):
+        f = {"_id": iid, "loc": loc}
+        if not admin:                                   # user: sirf 24 ghante ke andar, admin: kabhi bhi
+            f["at"] = {"$gt": self._now() - timedelta(hours=24)}
+        return f
 
     def delete(self, iid, loc, admin):
-        with self._c() as c, c.cursor() as cur:
-            cur.execute("""delete from diet_uploads where id=%s and location_name=%s
-                           and (%s or created_at > now() - interval '24 hours')""", (iid, loc, admin))
-            return cur.rowcount == 1
+        return self.up.delete_one(self._flt(iid, loc, admin)).deleted_count == 1
 
     def replace(self, iid, loc, admin, img, th):
-        with self._c() as c, c.cursor() as cur:
-            cur.execute("""update diet_uploads set img=%s, thumb=%s, mime='image/jpeg'
-                           where id=%s and location_name=%s and (%s or created_at > now() - interval '24 hours')""",
-                        (img, th, iid, loc, admin))
-            return cur.rowcount == 1
+        return self.up.update_one(self._flt(iid, loc, admin),
+                                  {"$set": {"img": Binary(img), "thumb": Binary(th), "mime": "image/jpeg"}}).modified_count == 1
 
 
 _store = None
 _lock = threading.Lock()
-
-
-def _works(kw) -> bool:
-    try:
-        with psycopg.connect(connect_timeout=6, prepare_threshold=None, **kw) as c:
-            c.execute("select 1")
-        return True
-    except Exception:
-        return False
-
-
-def _find_conn():
-    first = []
-    if DATABASE_URL:
-        first.append({"conninfo": DATABASE_URL})
-    if PROJECT_REF:
-        first.append(dict(dbname="postgres", password=DB_PASSWORD, host=f"db.{PROJECT_REF}.supabase.co", port=5432, user="postgres"))
-    for kw in first:
-        if _works(kw):
-            return kw
-    if not PROJECT_REF:
-        return None
-    cands = [dict(dbname="postgres", password=DB_PASSWORD, host=f"aws-{p}-{r}.pooler.supabase.com", port=6543,
-                  user=f"postgres.{PROJECT_REF}") for r in POOLER_REGIONS for p in (0, 1)]
-    ex = cf.ThreadPoolExecutor(12)
-    futs = {ex.submit(_works, kw): kw for kw in cands}
-    try:
-        for f in cf.as_completed(futs):
-            if f.result():
-                return futs[f]
-    finally:
-        ex.shutdown(wait=False, cancel_futures=True)
-    return None
-
-
 _down = 0
 
 
 def store():
-    """Hamesha Postgres. DB na mile to DbDown (503) — photo kahin aur save nahi hoti."""
+    """Hamesha MongoDB. DB na mile to DbDown (503) — photo kahin aur save nahi hoti."""
     global _store, _down
     with _lock:
         if _store is None:
             if time.time() < _down:
                 raise DbDown()
-            kw = _find_conn() if (psycopg and (DATABASE_URL or PROJECT_REF)) else None
-            if kw:
-                try:
-                    st = Pg(kw)
-                    st.init()
-                    _store = st
-                    print("Storage: Postgres")
-                except Exception as e:
-                    print("DB init failed:", repr(e))
-            if _store is None:
-                _down = time.time() + 20         # 20 sec baad dobara try (har request par scan nahi)
+            try:
+                st = Mongo(MONGO_URL)
+                st.init()
+                _store = st
+                print("Storage: MongoDB ->", DB_NAME)
+            except Exception as e:
+                print("MongoDB init failed:", repr(e))
+                _down = time.time() + 20
                 raise DbDown()
     return _store
 
@@ -433,17 +384,22 @@ def h_data(d, req):
     if not is_open(p):
         raise ApiErr("CLOSED")
     gal = [{"id": str(i), "meal": m, "t": t.astimezone(IST).strftime("%H:%M")}
-           for i, m, t in store().listing(p["loc"], today())]
+           for i, m, t in store().listing(scope(p), today())]
     return {"ok": True, "gal": gal, "win": WIN, "now": ist_min(), "role": p["role"]}
 
 
 def h_img(d, req):
     p = need(d, "user")
     iid = str(uuid.UUID(str(d["id"])))
-    blob = store().get(iid, p["loc"], bool(d.get("full")))
+    blob = store().get(iid, scope(p), bool(d.get("full")))
     if blob is None:
         raise ApiErr("NOTFOUND")
-    return {"ok": True, "mime": "image/jpeg", "b": b64e(unseal(blob, iid.encode()))}
+    try:
+        raw = unseal(blob, iid.encode())
+    except Exception as e:
+        print("IMG DECRYPT FAIL", iid, repr(e))     # APP_SECRET badla ho to purani photos yahin fail hongi
+        raise ApiErr("DECRYPT")
+    return {"ok": True, "mime": "image/jpeg", "b": b64e(raw)}
 
 
 def _chk_img(d):
@@ -492,14 +448,14 @@ def h_replace(d, req):
         raise ApiErr("CLOSED")
     _chk_loc(d, p)
     iid = str(uuid.UUID(str(d["id"])))
-    if not store().replace(iid, p["loc"], p["role"] == "admin", seal(img, iid.encode()), seal(th, iid.encode())):
+    if not store().replace(iid, scope(p), p["role"] == "admin", seal(img, iid.encode()), seal(th, iid.encode())):
         raise ApiErr("EXPIRED")
     return {"ok": True}
 
 
 def h_delete(d, req):
     p = need(d, "user")                           # user 24 ghante ke andar, admin kabhi bhi
-    if not store().delete(str(uuid.UUID(str(d["id"]))), p["loc"], p["role"] == "admin"):
+    if not store().delete(str(uuid.UUID(str(d["id"]))), scope(p), p["role"] == "admin"):
         raise ApiErr("EXPIRED")
     return {"ok": True}
 
@@ -631,6 +587,8 @@ h2.sh{margin:18px 2px 0;font-size:1.15rem}
 .cd{display:inline-block;margin:2px 0 8px;padding:6px 14px;border-radius:20px;font-weight:700;font-size:.88rem;background:#2e7d3222;color:var(--g)}
 .cd.s0{background:#f9a82522;color:#b77700}.cd.s2{background:#9aa5a022;color:var(--mu)}
 .cd.hot{background:#d32f2f22;color:var(--r);animation:blink 1s infinite}
+.cell.bad{display:flex;align-items:center;justify-content:center;text-align:center;padding:6px;color:var(--r);font-size:.74rem;font-weight:600}
+.cell.bad:before{content:attr(data-msg)}.cell.bad img{display:none}
 /* login */
 .lg{background:var(--card);padding:28px 24px;border-radius:24px;box-shadow:var(--sh);width:min(92vw,390px);border:1px solid var(--bd)}
 .lg .lo{font-size:3rem}.lg h2{margin:4px 0 4px}
@@ -673,7 +631,7 @@ const LBL={breakfast:"नाश्ता",lunch:"दोपहर का खा�
 const ICO={breakfast:"🥣",lunch:"🍛",snack:"🍪",dinner:"🍽️"};
 const ERR={LOCATION:"🚫 यह लोकेशन मान्य नहीं है, फोटो सेव नहीं हुई",TIME:"⏰ अपलोड का समय समाप्त हो चुका है",MAX:"❌ इस भोजन की अधिकतम फोटो पूरी हो चुकी हैं",
  EXPIRED:"❌ 24 घंटे से ज़्यादा हो गए, बदलाव नहीं हो सकता",TOOBIG:"❌ फोटो बहुत बड़ी है",NOTIMG:"❌ सिर्फ फोटो अपलोड करें",CLOSED:"⏰ अभी साइट बंद है",
- SESSION:"🔐 सेशन खत्म, पेज दोबारा खोलें",DENIED:"🔒 यह काम आपके लिए अनुमत नहीं है",FAIL:"❌ सेव नहीं हो सका, फिर कोशिश करें"};
+ SESSION:"🔐 सेशन खत्म, पेज दोबारा खोलें",DENIED:"🔒 यह काम आपके लिए अनुमत नहीं है",FAIL:"❌ सेव नहीं हो सका, फिर कोशिश करें",DECRYPT:"⚠️ फोटो पढ़ी नहीं जा सकी",NOTFOUND:"⚠️ फोटो नहीं मिली",SESSION2:""};
 const SVG_OK='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"><circle cx="100" cy="100" r="92" fill="#2e7d32"/><circle cx="100" cy="100" r="78" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="4"/><path d="M56 104l30 30 60-68" fill="none" stroke="#fff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const SVG_NO='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"><circle cx="100" cy="100" r="92" fill="#d32f2f"/><rect x="62" y="92" width="76" height="58" rx="10" fill="#fff"/><path d="M76 92V76a24 24 0 0148 0v16" fill="none" stroke="#fff" stroke-width="12"/><path d="M90 108l20 26M110 108l-20 26" stroke="#d32f2f" stroke-width="9" stroke-linecap="round"/></svg>';
 const svgUri=s=>"data:image/svg+xml;utf8,"+encodeURIComponent(s);
@@ -742,11 +700,12 @@ const IC=new Map();let q=[],run=0;
 async function loadData(){const r=await call("data",{tok:S.tok});if(!r.ok)throw new Error(r.err);S.gal=r.gal;S.win=r.win;
   const ids=new Set(r.gal.map(g=>g.id));IC.forEach((u,k)=>{if(!ids.has(k)){URL.revokeObjectURL(u);IC.delete(k)}})}
 function setImg(id,u){document.querySelectorAll('img[data-id="'+id+'"]').forEach(i=>{i.onload=()=>i.parentElement.classList.remove("sk");i.src=u})}
+function badImg(id,err){console.error("img fail",id,err);document.querySelectorAll('img[data-id="'+id+'"]').forEach(i=>{const c=i.parentElement;c.classList.remove("sk");c.classList.add("bad");c.setAttribute("data-msg",ERR[err]||"⚠️ फोटो लोड नहीं हुई")})}
 function pump(){while(run<4&&q.length){const id=q.shift();run++;
-  call("img",{tok:S.tok,id}).then(r=>{if(!r.ok)return;const u=URL.createObjectURL(new Blob([b64d(r.b)],{type:r.mime}));IC.set(id,u);setImg(id,u)})
-   .catch(()=>{}).finally(()=>{run--;pump()})}}
+  call("img",{tok:S.tok,id}).then(r=>{if(!r.ok)return badImg(id,r.err);const u=URL.createObjectURL(new Blob([b64d(r.b)],{type:r.mime}));IC.set(id,u);setImg(id,u)})
+   .catch(e=>{console.error('img',id,e);badImg(id,'FAIL')}).finally(()=>{run--;pump()})}}
 function hydrate(){const need=new Set();document.querySelectorAll("img[data-id]").forEach(i=>{const id=i.dataset.id;IC.has(id)?setImg(id,IC.get(id)):need.add(id)});q=[...need];pump()}
-async function zoom(id){try{toast("⏳ फोटो खुल रही है…");const r=await call("img",{tok:S.tok,id,full:1});if(!r.ok)return;
+async function zoom(id){try{toast("⏳ फोटो खुल रही है…");const r=await call("img",{tok:S.tok,id,full:1});if(!r.ok)return toast(ERR[r.err]||ERR.FAIL);
   const u=URL.createObjectURL(new Blob([b64d(r.b)],{type:r.mime})),z=$("zoom");z.dataset.u=u;$("zimg").src=u;z.style.display="flex"}catch(e){}}
 function closeZoom(){const z=$("zoom");z.style.display="none";if(z.dataset.u){URL.revokeObjectURL(z.dataset.u);z.dataset.u=""}$("zimg").removeAttribute("src")}
 
