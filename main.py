@@ -1736,7 +1736,6 @@ def open_txt(blob, aad: str) -> str:
     except Exception:
         return ""
 
-
 def hkey(kind: str, v: str) -> str:
     return hmac.new(SIGN_KEY, (kind + ":" + v).encode(), hashlib.sha256).hexdigest()[:32]
 
